@@ -140,7 +140,7 @@ knows how this can be implemented.
 
 ## Screenshots
 
-![web interface](docs/images/webinterface2.png)
+![web interface](docs/images/webinterface3.png)
 
 ## License
 
