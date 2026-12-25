@@ -144,6 +144,8 @@ private:
 
 #define DALI_BAUD 1200
 
+
+
 //bit8=extended commands, bit9=repeat
 #define DALI_OFF 0 //0  - Turns off lighting.
 #define DALI_UP 1 //1  - Increases the lighting control level for 200 ms according to the Fade rate.
