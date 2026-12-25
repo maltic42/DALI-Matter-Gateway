@@ -19,11 +19,11 @@
 #include <Arduino.h>
 #include <WebServer.h>
 
-class DaliMatterLight;
+class MatterDimmableLight;
 
 void handleRoot(
 	WebServer &server,
-	DaliMatterLight lights[],
+	MatterDimmableLight lights[],
 	uint8_t lightCount,
 	const char *lightNames[],
 	const bool lightIsGroup[],
@@ -34,7 +34,7 @@ void handleRoot(
 
 void handleStatus(
 	WebServer &server,
-	DaliMatterLight lights[],
+	MatterDimmableLight lights[],
 	uint8_t lightCount,
 	const char *lightNames[],
 	const bool lightIsGroup[],

@@ -27,5 +27,3 @@ const uint8_t lightStatusIds[] = {
   17, // device short address in group 1
   4   // DALI device short address 4
 };
-
-DaliLightInfo daliLightInfo[lightCount] = {};
