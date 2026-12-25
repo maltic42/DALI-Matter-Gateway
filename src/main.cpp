@@ -95,6 +95,232 @@ void init_dali() {
   addLogLine(webLog, "DALI setup completed.");
 }
 
+
+void query_dali_light_types() {
+
+    for (uint8_t i = 0; i < lightCount; ++i) {
+
+        DaliLightInfo &light = daliLightInfo[i];
+        const uint8_t address = lightStatusIds[i];
+
+        // Reset information for this light
+        memset(&light, 0, sizeof(DaliLightInfo));
+
+        // Initialize assigned colour values
+        for (uint8_t channel = 0;
+             channel < MAX_DALI_COLOUR_CHANNELS;
+             ++channel) {
+            light.assignedColour[channel] = -1;
+        }
+
+        addLogLine(webLog,
+            "----------------------------------------");
+
+        addLogLine(webLog,
+            "Detecting DALI capabilities for light " +
+            String(i + 1));
+
+        // -------------------------------------------------
+        // 1. Query supported device types
+        // -------------------------------------------------
+
+        int16_t type = dali.cmd(
+            DALI_QUERY_DEVICE_TYPE,
+            address
+        );
+
+        addLogLine(webLog,
+            "DALI device type for light " +
+            String(i + 1) + ": " + String(type));
+
+        if (type < 0) {
+            addLogLine(webLog,
+                "Device type query failed for light " +
+                String(i + 1));
+            continue;
+        }
+
+        light.deviceTypeQueryValid = true;
+        light.deviceType = (uint8_t)type;
+
+        // Detect multiple supported device types
+        if (type == 0xFF) {
+
+            uint8_t queryCount = 0;
+
+            while (queryCount < 16) {
+
+                type = dali.cmd(
+                    DALI_QUERY_NEXT_DEVICE_TYPE,
+                    address
+                );
+
+                if (type < 0) {
+                    addLogLine(webLog,
+                        "Next device type query failed for light " +
+                        String(i + 1));
+                    break;
+                }
+
+                // Stop when no further device types are available
+                if (type == 0xFE) {
+                    break;
+                }
+
+                addLogLine(webLog,
+                    "DALI next device type for light " +
+                    String(i + 1) + ": " + String(type));
+
+                if (type == 6) {
+                    light.supportsDT6 = true;
+                }
+
+                if (type == 8) {
+                    light.dt8Supported = true;
+                }
+
+                ++queryCount;
+            }
+
+        } else {
+
+            // Only one device type is supported
+            if (type == 6) {
+                light.supportsDT6 = true;
+            }
+
+            if (type == 8) {
+                light.dt8Supported = true;
+            }
+        }
+
+        addLogLine(webLog,
+            "  DT6 supported: " +
+            String(light.supportsDT6 ? "Yes" : "No"));
+
+        addLogLine(webLog,
+            "  DT8 supported: " +
+            String(light.dt8Supported ? "Yes" : "No"));
+
+        // -------------------------------------------------
+        // 2. Handle devices without DT8
+        // -------------------------------------------------
+
+        if (!light.dt8Supported) {
+
+            if (light.supportsDT6) {
+                light.matterType = MATTER_LIGHT_DIMMABLE;
+            }
+
+            addLogLine(webLog,
+                "  Matter device: " +
+                String((uint8_t)light.matterType));
+
+            continue;
+        }
+
+        // -------------------------------------------------
+        // 3. Query DT8 colour type features
+        // -------------------------------------------------
+
+        // Enable DT8 before the application extended command
+        dali.cmd(DALI_ENABLE_DEVICE_TYPE_X | 0x0200, 8);
+
+        int16_t features = dali.cmd(
+            0xF9,
+            address
+        );
+
+        if (features < 0 || features > 255) {
+
+            addLogLine(webLog,
+                "Colour features query failed for light " +
+                String(i + 1) + ": " + String(features));
+
+            // Fall back to a dimmable light if DT6 is available
+            if (light.supportsDT6) {
+                light.matterType = MATTER_LIGHT_DIMMABLE;
+            }
+
+            addLogLine(webLog,
+                "  Matter device: " +
+                String((uint8_t)light.matterType));
+
+            continue;
+        }
+
+        // Decode colour type feature bits
+        uint8_t featureByte = (uint8_t)features;
+
+        light.supportsXY =
+            (featureByte & 0x01) != 0;
+
+        light.supportsTc =
+            (featureByte & 0x02) != 0;
+
+        light.primaryCount =
+            (featureByte >> 2) & 0x07;
+
+        light.rgbwafChannelCount =
+            (featureByte >> 5) & 0x07;
+
+        light.colourFeaturesValid = true;
+
+        addLogLine(webLog,
+            "DALI colour features for light " +
+            String(i + 1) + ": " + String(featureByte));
+
+        addLogLine(webLog,
+            "  XY: " +
+            String(light.supportsXY ? "Yes" : "No"));
+
+        addLogLine(webLog,
+            "  Tc: " +
+            String(light.supportsTc ? "Yes" : "No"));
+
+        addLogLine(webLog,
+            "  Primary colours: " +
+            String(light.primaryCount));
+
+        addLogLine(webLog,
+            "  RGBWAF channels: " +
+            String(light.rgbwafChannelCount));
+
+        // -------------------------------------------------
+        // 4. Determine Matter device type
+        // -------------------------------------------------
+
+        if (light.rgbwafChannelCount == 4) {
+
+            // Assume RGBW configuration for four colour channels
+            light.matterType = MATTER_LIGHT_EXTENDED_COLOR;
+
+            addLogLine(webLog,
+                "  Colour configuration: RGBW");
+
+        } else if (light.rgbwafChannelCount > 0 ||
+                   light.supportsXY) {
+
+            // Other colour configurations use extended colour
+            light.matterType = MATTER_LIGHT_EXTENDED_COLOR;
+
+        } else if (light.supportsDT6) {
+
+            // DT6 and Tc-only devices use a dimmable Matter device
+            light.matterType = MATTER_LIGHT_DIMMABLE;
+
+        } else {
+
+            light.matterType = MATTER_LIGHT_NONE;
+        }
+
+        addLogLine(webLog,
+            "  Matter device: " +
+            String((uint8_t)light.matterType));
+    }
+}
+
+
 // Handle a requested Matter light state change.
 // @param state The requested on/off state.
 // @param brightness The requested brightness level.
@@ -173,8 +399,6 @@ void init_webserver() {
 // Initialize Matter lights, callbacks, identity, and basic information.
 
 void init_matter() {
-  int16_t level;
-
   addLogLine(webLog, "Setting up Matter ...");
   for (uint8_t i = 0; i < lightCount; ++i) {
 
@@ -265,6 +489,7 @@ void setup() {
   init_ota();
   init_webserver();
   init_dali();
+  query_dali_light_types();
   init_matter();
   updateCloudValues=true;
   previousMillis = millis();
