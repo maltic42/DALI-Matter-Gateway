@@ -2,44 +2,33 @@
 
 #include <stdint.h>
 
-#define MAX_DALI_COLOUR_CHANNELS 6
-
+// Matter endpoint type selected from the capabilities detected on a DALI light.
 enum MatterLightType : uint8_t {
     MATTER_LIGHT_NONE = 0,
     MATTER_LIGHT_DIMMABLE,
     MATTER_LIGHT_EXTENDED_COLOR
 };
 
+// DALI capabilities retained for each configured light after startup detection.
 struct DaliLightInfo {
-    uint8_t deviceType;
+    bool dt8Supported; // Supports IEC 62386-209 color control.
+    bool supportsDT6;  // Supports IEC 62386-207 dimming.
 
-    bool dt8Supported;
-    bool supportsDT6;
+    bool supportsXY;   // Supports xy color coordinates.
+    bool supportsTc;   // Supports color-temperature control.
 
-    bool supportsXY;
-    bool supportsTc;
+    uint8_t rgbwafChannelCount; // Number of supported RGBWAF channels.
 
-    uint8_t primaryCount;
-    uint8_t rgbwafChannelCount;
-
+    // Raw QUERY RGBWAF CONTROL reply, including the gear's control mode.
     uint8_t rgbwafControl;
-    uint8_t linkedChannels;
-    uint8_t controlType;
+    bool rgbwafControlValid; // True only when the query returned a valid byte.
 
-    int16_t assignedColour[MAX_DALI_COLOUR_CHANNELS];
-
-    bool deviceTypeQueryValid;
-    bool colourFeaturesValid;
-    bool rgbwafControlValid;
-    bool colourAssignmentsValid;
-
-    MatterLightType matterType;
+    MatterLightType matterType; // Matter endpoint selected from these capabilities.
 };
 
 
 extern DaliLightInfo daliLightInfo[];
 
-extern DaliLightInfo daliLightInfo[];
 extern const char *lightNames[];
 extern const bool lightIsGroup[];
 extern const uint8_t lightSetIds[];

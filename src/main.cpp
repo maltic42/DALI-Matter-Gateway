@@ -17,9 +17,6 @@
 #include <Matter.h>
 #include <WiFi.h>
 #include <WebServer.h>
-#include <Preferences.h>
-#include <ESPmDNS.h>
-#include <WiFiUdp.h>
 #include <ArduinoOTA.h>
 #include <time.h>
 #include <DALI_lib.h>
@@ -44,14 +41,27 @@ String webLog;
 // DALI variables
 #define TX_PIN 17
 #define RX_PIN 14
-extern uint8_t DALI_Addr[64];
-extern uint8_t DALI_NUM;
 Dali dali;
 hw_timer_t *timer = NULL;
-bool dataReceived=false;
 bool updateCloudValues=false;
-uint8_t firstOctet,secondOctet;
 unsigned long previousMillis = 0;
+
+// DALI DT8 Part 209 command opcodes and RGBWAF control bits.
+constexpr uint8_t DALI_DT8_QUERY_COLOR_STATUS = 0xF8;       // Query active color type.
+constexpr uint8_t DALI_DT8_QUERY_COLOR_TYPE_FEATURES = 0xF9;
+constexpr uint8_t DALI_DT8_QUERY_COLOR_VALUE = 0xFA;        // Query selected color value.
+constexpr uint8_t DALI_DT8_QUERY_RGBWAF_CONTROL = 0xFB;     // Query channel links and control type.
+constexpr uint8_t DALI_DT8_RGBWAF_CONTROL_TYPE_MASK = 0xC0; // Control type occupies bits 7-6.
+constexpr uint8_t DALI_DT8_RGBWAF_NORMALISED_CONTROL = 0x80; // Control type 2.
+constexpr uint8_t DALI_DT8_RGBWAF_ACTIVE_MASK = 0x80;       // Color Status bit 7 means RGBWAF active.
+// DT8 setters stage temporary values; ACTIVATE applies them to the gear.
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_X_COORDINATE = 0xE0;
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_Y_COORDINATE = 0xE1;
+constexpr uint8_t DALI_DT8_ACTIVATE = 0xE2;
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_RGB_DIM_LEVEL = 0xEB;
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_WAF_DIM_LEVEL = 0xEC;
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_RGBWAF_CONTROL = 0xED;
+constexpr uint8_t DALI_COMMAND_OFF = 0x00;
 
 // DALI code
 
@@ -97,23 +107,15 @@ void init_dali() {
 }
 
 
+// Discover the supported DALI device types and DT8 color features.
 void query_dali_light_types() {
-    constexpr uint8_t queryRgbwafControl = 0xFB;
-
     for (uint8_t i = 0; i < lightCount; ++i) {
 
         DaliLightInfo &light = daliLightInfo[i];
         const uint8_t address = lightStatusIds[i];
 
-        // Reset information for this light
+        // Reset detected capabilities before querying this configured device.
         memset(&light, 0, sizeof(DaliLightInfo));
-
-        // Initialize assigned colour values
-        for (uint8_t channel = 0;
-             channel < MAX_DALI_COLOUR_CHANNELS;
-             ++channel) {
-            light.assignedColour[channel] = -1;
-        }
 
         addLogLine(webLog,
             "----------------------------------------");
@@ -141,9 +143,6 @@ void query_dali_light_types() {
                 String(i + 1));
             continue;
         }
-
-        light.deviceTypeQueryValid = true;
-        light.deviceType = (uint8_t)type;
 
         // Detect multiple supported device types
         if (type == 0xFF) {
@@ -229,7 +228,7 @@ void query_dali_light_types() {
         dali.cmd(DALI_ENABLE_DEVICE_TYPE_X | 0x0200, 8);
 
         int16_t features = dali.cmd(
-            0xF9,
+            DALI_DT8_QUERY_COLOR_TYPE_FEATURES,
             address
         );
 
@@ -252,7 +251,7 @@ void query_dali_light_types() {
         }
 
         // Decode colour type feature bits
-        uint8_t featureByte = (uint8_t)features;
+        const uint8_t featureByte = static_cast<uint8_t>(features);
 
         light.supportsXY =
             (featureByte & 0x01) != 0;
@@ -260,13 +259,11 @@ void query_dali_light_types() {
         light.supportsTc =
             (featureByte & 0x02) != 0;
 
-        light.primaryCount =
+        const uint8_t primaryCount =
             (featureByte >> 2) & 0x07;
 
         light.rgbwafChannelCount =
             (featureByte >> 5) & 0x07;
-
-        light.colourFeaturesValid = true;
 
         addLogLine(webLog,
             "DALI colour features for light " +
@@ -282,7 +279,7 @@ void query_dali_light_types() {
 
         addLogLine(webLog,
             "  Primary colours: " +
-            String(light.primaryCount));
+            String(primaryCount));
 
         addLogLine(webLog,
             "  RGBWAF channels: " +
@@ -291,7 +288,7 @@ void query_dali_light_types() {
         if (light.rgbwafChannelCount > 0) {
             dali.cmd(DALI_ENABLE_DEVICE_TYPE_X, 8);
             const int16_t rgbwafControl =
-                dali.cmd(queryRgbwafControl, address);
+                dali.cmd(DALI_DT8_QUERY_RGBWAF_CONTROL, address);
             if (rgbwafControl >= 0 && rgbwafControl <= 255) {
                 light.rgbwafControl = static_cast<uint8_t>(rgbwafControl);
                 light.rgbwafControlValid = true;
@@ -341,14 +338,12 @@ void query_dali_light_types() {
 
 
 // Handle a requested Matter light state change.
-// @param state The requested on/off state.
-// @param brightness The requested brightness level.
-// @return Whether the state change was accepted.
-
-bool setLightState(bool state, uint8_t brightness) {
+// Accept the generic Matter callback; DALI updates use the specialized callbacks.
+bool setLightState(bool, uint8_t) {
   return true;
 }
 
+// Send a direct arc-power level to the configured short address or group.
 void setDaliLightLevel(uint8_t index, uint8_t level) {
   uint8_t address = lightSetIds[index];
   if (lightIsGroup[index]) {
@@ -363,17 +358,21 @@ void setDaliLightLevel(uint8_t index, uint8_t level) {
   dali.set_level(level, address);
 }
 
+// Return the 7-bit DALI target address, including the group-address flag.
 uint8_t getDaliLightAddress(uint8_t index) {
   return lightIsGroup[index] ? lightSetIds[index] + 64 : lightSetIds[index];
 }
 
+// Read the active RGBWAF channel values and convert the white contribution to RGB.
+// @param index The configured light index.
+// @param rgb Receives the resulting RGB color when the query succeeds.
+// @return Whether the gear reported an active RGBWAF color and all channels.
 bool queryDaliRgbwColor(uint8_t index, espRgbColor_t &rgb) {
-  constexpr uint8_t queryColorStatus = 0xF8;
-  constexpr uint8_t queryColorValue = 0xFA;
-  constexpr uint8_t rgbwafActiveMask = 0x80;
+  // Part 209 Query Colour Value selectors for R, G, B, and W.
   constexpr uint8_t rgbwafSelectors[] = {9, 10, 11, 12};
 
   const uint8_t address = lightStatusIds[index];
+  // Querying actual level refreshes the gear's reported color before reading it.
   const int16_t actualLevel = dali.cmd(DALI_QUERY_ACTUAL_LEVEL, address);
   if (actualLevel < 0 || actualLevel > 254) {
     addLogLine(webLog,
@@ -383,14 +382,15 @@ bool queryDaliRgbwColor(uint8_t index, espRgbColor_t &rgb) {
   }
 
   dali.cmd(DALI_ENABLE_DEVICE_TYPE_X, 8);
-  const int16_t colorStatus = dali.cmd(queryColorStatus, address);
+  const int16_t colorStatus =
+    dali.cmd(DALI_DT8_QUERY_COLOR_STATUS, address);
   if (colorStatus < 0 || colorStatus > 255) {
     addLogLine(webLog,
       "Could not query DT8 color status for light " + String(index + 1) +
       ": " + String(colorStatus));
     return false;
   }
-  if ((colorStatus & rgbwafActiveMask) == 0) {
+  if ((colorStatus & DALI_DT8_RGBWAF_ACTIVE_MASK) == 0) {
     addLogLine(webLog,
       "RGBWAF color is not active for light " + String(index + 1));
     return false;
@@ -400,7 +400,8 @@ bool queryDaliRgbwColor(uint8_t index, espRgbColor_t &rgb) {
   for (uint8_t channel = 0; channel < 4; ++channel) {
     dali.cmd(DALI_DATA_TRANSFER_REGISTER0, rgbwafSelectors[channel]);
     dali.cmd(DALI_ENABLE_DEVICE_TYPE_X, 8);
-    const int16_t value = dali.cmd(queryColorValue, address);
+    const int16_t value =
+      dali.cmd(DALI_DT8_QUERY_COLOR_VALUE, address);
     if (value < 0 || value > 254) {
       addLogLine(webLog,
         "Could not query RGBW channel " + String(channel) +
@@ -423,16 +424,11 @@ bool queryDaliRgbwColor(uint8_t index, espRgbColor_t &rgb) {
   return true;
 }
 
-constexpr uint8_t DALI_DT8_RGBWAF_CONTROL_TYPE_MASK = 0xC0;
-constexpr uint8_t DALI_DT8_RGBWAF_NORMALISED_CONTROL = 0x80;
-constexpr uint8_t DALI_DT8_SET_TEMPORARY_X_COORDINATE = 0xE0;
-constexpr uint8_t DALI_DT8_SET_TEMPORARY_Y_COORDINATE = 0xE1;
-constexpr uint8_t DALI_DT8_ACTIVATE = 0xE2;
-constexpr uint8_t DALI_DT8_SET_TEMPORARY_RGB_DIM_LEVEL = 0xEB;
-constexpr uint8_t DALI_DT8_SET_TEMPORARY_WAF_DIM_LEVEL = 0xEC;
-constexpr uint8_t DALI_DT8_SET_TEMPORARY_RGBWAF_CONTROL = 0xED;
-constexpr uint8_t DALI_COMMAND_OFF = 0x00;
-
+// Transmit a 16-bit DALI forward frame and log transport errors.
+// @param index The configured light index, used for diagnostics.
+// @param firstByte The address or special-command byte.
+// @param secondByte The command or data byte.
+// @return Whether the frame was transmitted successfully.
 bool sendDaliForwardFrame(uint8_t index, uint8_t firstByte, uint8_t secondByte) {
   uint8_t frame[] = {firstByte, secondByte};
   const uint8_t result = dali.tx_wait(frame, 16);
@@ -447,6 +443,11 @@ bool sendDaliForwardFrame(uint8_t index, uint8_t firstByte, uint8_t secondByte) 
   return false;
 }
 
+// Enable DT8 and send one addressed Part 209 extended command.
+// @param index The configured light index, used for diagnostics.
+// @param address The 7-bit short or group address.
+// @param command The DT8 extended-command opcode.
+// @return Whether both forward frames were transmitted successfully.
 bool sendDaliDt8Command(uint8_t index, uint8_t address, uint8_t command) {
   return sendDaliForwardFrame(
            index, static_cast<uint8_t>(DALI_ENABLE_DEVICE_TYPE_X), 8) &&
@@ -454,8 +455,11 @@ bool sendDaliDt8Command(uint8_t index, uint8_t address, uint8_t command) {
            index, static_cast<uint8_t>((address << 1) | 1), command);
 }
 
+// Stage and activate the RGBW channel levels for an HSV color.
+// The master arc-power level remains independent of these channel values.
 bool setDaliRgbwColor(uint8_t index, uint8_t address, espHsvColor_t hsv, bool state) {
   const DaliLightInfo &light = daliLightInfo[index];
+  // Preserve the gear's control mode and link only the detected RGBW channels.
   const uint8_t controlType = light.rgbwafControlValid
     ? light.rgbwafControl & DALI_DT8_RGBWAF_CONTROL_TYPE_MASK
     : DALI_DT8_RGBWAF_NORMALISED_CONTROL;
@@ -483,6 +487,7 @@ bool setDaliRgbwColor(uint8_t index, uint8_t address, espHsvColor_t hsv, bool st
     " B=" + String(blue) + " W=" + String(white) +
     " control=0x" + byteToHex(rgbwafControl));
 
+  // DTR0 sets RGBWAF control; DTR0-2 then stage RGB and W channel levels.
   const bool colorSet =
     sendDaliForwardFrame(
       index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER0),
@@ -518,6 +523,7 @@ bool setDaliRgbwColor(uint8_t index, uint8_t address, espHsvColor_t hsv, bool st
   return true;
 }
 
+// Convert HSV to xy, activate the DT8 xy coordinates, and apply the requested level.
 bool setDaliXyColor(uint8_t index, uint8_t address, espHsvColor_t hsv, bool state) {
   espHsvColor_t fullBrightnessHsv = hsv;
   fullBrightnessHsv.v = 254;
@@ -552,6 +558,7 @@ bool setDaliXyColor(uint8_t index, uint8_t address, espHsvColor_t hsv, bool stat
     index, static_cast<uint8_t>(address << 1), state ? hsv.v : 0);
 }
 
+// Select the supported DT8 color representation for this light.
 bool setDaliColor(uint8_t index, espHsvColor_t hsv, bool state) {
   const uint8_t address = getDaliLightAddress(index);
   const DaliLightInfo &light = daliLightInfo[index];
@@ -569,6 +576,7 @@ bool setDaliColor(uint8_t index, espHsvColor_t hsv, bool state) {
   return false;
 }
 
+// Apply Matter on/off requests to either the color or dimmable DALI target.
 bool handleMatterLightOnOff(uint8_t index, bool state) {
   addLogLine(webLog,
     String("Received OnOff change for light ") +
@@ -586,6 +594,7 @@ bool handleMatterLightOnOff(uint8_t index, bool state) {
   return true;
 }
 
+// Apply a Matter brightness request to an on DALI light.
 bool handleMatterLightBrightness(uint8_t index, uint8_t level) {
   addLogLine(webLog,
     String("Received brightness change for light ") +
@@ -679,6 +688,7 @@ void init_matter() {
       continue;
     }
 
+    // Seed the Matter endpoint with the active DALI color before publishing it.
     espHsvColor_t initialColor = {0, 0, 64};
     if (daliLightInfo[i].rgbwafChannelCount == 4) {
       espRgbColor_t initialRgb;
@@ -761,9 +771,8 @@ void init_matter() {
 
   addLogLine(webLog, "Updating Matter Identity...");
 
-  // Attribute IDs for Basic Information Cluster (0x0028)
+  // Attribute IDs for the Matter Basic Information cluster (0x0028).
   uint32_t cluster_id = chip::app::Clusters::BasicInformation::Id;
-  cluster_t *cluster = cluster::get((uint16_t)2, cluster_id);
 
   auto update_attr = [&](uint32_t endpoint_id, uint32_t attr_id, const char* value) {
     esp_matter_attr_val_t val = esp_matter_char_str((char*)value, strlen(value));
@@ -776,10 +785,6 @@ void init_matter() {
 
   // Update Node Label (The friendly name)
   update_attr(0, chip::app::Clusters::BasicInformation::Attributes::NodeLabel::Id, "DALI-Matter-Bridge");
-  
- // attribute::create(cluster, chip::app::Clusters::BasicInformation::Attributes::NodeLabel::Id, ATTRIBUTE_FLAG_NONVOLATILE | ATTRIBUTE_FLAG_WRITABLE, esp_matter_char_str("DALI-Matter-Bridge x", strlen("DALI-Matter-Bridge")));
-  
-  // addLogLine(webLog, String("Endpoint ID for light 1: ")+String(lights[1].getEndPointId()));
 
   addLogLine(webLog, "Matter setup completed.");
 }
@@ -820,12 +825,12 @@ void loop() {
   if(bitcnt>=8) {
     updateCloudValues=false;
     for(uint8_t i=0;i<=(bitcnt-1)>>3;i+=2) {
-      firstOctet = data[i];
+      const uint8_t firstOctet = data[i];
       i++;
       if (i>(bitcnt-1)>>3) {
         break;
       }
-      secondOctet = data[i];  
+      const uint8_t secondOctet = data[i];
       addLogLine(webLog, String("DALI data received: ")+byteToHex(firstOctet)+String(" ")+byteToHex(secondOctet));
       addLogLine(webLog, String("DALI command: ") + daliAddressToString(firstOctet, secondOctet));
       // Refresh light status after OFF (0), RECALL MAX LEVEL (5), DOWN (2), UP (1) or GO TO LAST ACTIVE LEVEL (10)

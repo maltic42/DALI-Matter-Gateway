@@ -80,6 +80,7 @@ void handleRoot(
       html += String(i);
       html += "'>";
       if (MatterColorLight *color = lights[i].color()) {
+        // Render the endpoint's current HSV state as an RGB swatch.
         const espRgbColor_t rgb = color->getColorRGB();
         html += "<span class='rgb-swatch' style='background-color:rgb(";
         html += String(rgb.r) + "," + String(rgb.g) + "," + String(rgb.b);
@@ -180,6 +181,7 @@ void handleStatus(
     json += lights[i].isInitialized() ? String(lights[i].brightness()) : "0";
     json += ",\"rgb\":";
     if (MatterColorLight *color = lights[i].color()) {
+      // A null RGB value tells the browser to show the non-color marker.
       const espRgbColor_t rgb = color->getColorRGB();
       json += "[" + String(rgb.r) + "," + String(rgb.g) + "," +
         String(rgb.b) + "]";

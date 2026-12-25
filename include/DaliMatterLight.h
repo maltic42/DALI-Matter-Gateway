@@ -4,8 +4,10 @@
 #include <light_definitions.h>
 #include <memory>
 
+// Provide one interface for the dimmable and color Matter endpoint variants.
 class DaliMatterLight {
 public:
+  // Create the selected endpoint; initialColor applies only to color lights.
   bool begin(
     MatterLightType type,
     espHsvColor_t initialColor = {0, 0, 64}
@@ -37,14 +39,17 @@ public:
     return false;
   }
 
+  // Report whether an underlying Matter endpoint was created successfully.
   bool isInitialized() const {
     return dimmableLight != nullptr || colorLight != nullptr;
   }
 
+  // Return the Matter endpoint type selected during initialization.
   MatterLightType type() const {
     return lightType;
   }
 
+  // Return the common Matter endpoint interface, if initialized.
   MatterEndPoint *endpoint() const {
     if (dimmableLight != nullptr) {
       return dimmableLight.get();
@@ -55,14 +60,17 @@ public:
     return nullptr;
   }
 
+  // Return the dimmable endpoint, or null for other endpoint types.
   MatterDimmableLight *dimmable() const {
     return dimmableLight.get();
   }
 
+  // Return the color endpoint, or null for other endpoint types.
   MatterColorLight *color() const {
     return colorLight.get();
   }
 
+  // Read the current on/off state from the active endpoint.
   bool isOn() const {
     if (dimmableLight != nullptr) {
       return dimmableLight->getOnOff();
@@ -73,6 +81,7 @@ public:
     return false;
   }
 
+  // Read brightness, using the HSV value for color endpoints.
   uint8_t brightness() const {
     if (dimmableLight != nullptr) {
       return dimmableLight->getBrightness();
@@ -83,6 +92,7 @@ public:
     return 0;
   }
 
+  // Update the on/off attribute on the active endpoint.
   bool setOnOff(bool state) {
     if (dimmableLight != nullptr) {
       return dimmableLight->setOnOff(state);
@@ -93,6 +103,7 @@ public:
     return false;
   }
 
+  // Set brightness while preserving hue and saturation on color endpoints.
   bool setBrightness(uint8_t level) {
     if (dimmableLight != nullptr) {
       return dimmableLight->setBrightness(level);
@@ -105,6 +116,7 @@ public:
     return false;
   }
 
+  // Invoke the endpoint's accessory callback with its current state.
   void updateAccessory() {
     if (dimmableLight != nullptr) {
       dimmableLight->updateAccessory();
