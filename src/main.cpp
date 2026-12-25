@@ -98,6 +98,8 @@ void init_dali() {
 
 
 void query_dali_light_types() {
+    constexpr uint8_t queryRgbwafControl = 0xFB;
+
     for (uint8_t i = 0; i < lightCount; ++i) {
 
         DaliLightInfo &light = daliLightInfo[i];
@@ -286,6 +288,23 @@ void query_dali_light_types() {
             "  RGBWAF channels: " +
             String(light.rgbwafChannelCount));
 
+        if (light.rgbwafChannelCount > 0) {
+            dali.cmd(DALI_ENABLE_DEVICE_TYPE_X, 8);
+            const int16_t rgbwafControl =
+                dali.cmd(queryRgbwafControl, address);
+            if (rgbwafControl >= 0 && rgbwafControl <= 255) {
+                light.rgbwafControl = static_cast<uint8_t>(rgbwafControl);
+                light.rgbwafControlValid = true;
+                addLogLine(webLog,
+                    "  RGBWAF control: 0x" +
+                    byteToHex(light.rgbwafControl));
+            } else {
+                addLogLine(webLog,
+                    "  RGBWAF control query failed: " +
+                    String(rgbwafControl));
+            }
+        }
+
         // -------------------------------------------------
         // 4. Determine Matter device type
         // -------------------------------------------------
@@ -348,7 +367,8 @@ uint8_t getDaliLightAddress(uint8_t index) {
   return lightIsGroup[index] ? lightSetIds[index] + 64 : lightSetIds[index];
 }
 
-constexpr uint8_t DALI_DT8_RGBWAF_LINKED_CHANNEL_CONTROL = 0x7F;
+constexpr uint8_t DALI_DT8_RGBWAF_CONTROL_TYPE_MASK = 0xC0;
+constexpr uint8_t DALI_DT8_RGBWAF_NORMALISED_CONTROL = 0x80;
 constexpr uint8_t DALI_DT8_SET_TEMPORARY_X_COORDINATE = 0xE0;
 constexpr uint8_t DALI_DT8_SET_TEMPORARY_Y_COORDINATE = 0xE1;
 constexpr uint8_t DALI_DT8_ACTIVATE = 0xE2;
@@ -379,6 +399,14 @@ bool sendDaliDt8Command(uint8_t index, uint8_t address, uint8_t command) {
 }
 
 bool setDaliRgbwColor(uint8_t index, uint8_t address, espHsvColor_t hsv, bool state) {
+  const DaliLightInfo &light = daliLightInfo[index];
+  const uint8_t controlType = light.rgbwafControlValid
+    ? light.rgbwafControl & DALI_DT8_RGBWAF_CONTROL_TYPE_MASK
+    : DALI_DT8_RGBWAF_NORMALISED_CONTROL;
+  const uint8_t linkedChannels =
+    static_cast<uint8_t>((1U << light.rgbwafChannelCount) - 1U);
+  const uint8_t rgbwafControl = controlType | linkedChannels;
+
   hsv.v = state ? 254 : 0;
 
   espRgbColor_t rgb = espHsvColorToRgbColor(hsv);
@@ -395,12 +423,13 @@ bool setDaliRgbwColor(uint8_t index, uint8_t address, espHsvColor_t hsv, bool st
   addLogLine(webLog,
     String("Setting DALI RGBW for light ") + String(index + 1) +
     ": R=" + String(red) + " G=" + String(green) +
-    " B=" + String(blue) + " W=" + String(white));
+    " B=" + String(blue) + " W=" + String(white) +
+    " control=0x" + byteToHex(rgbwafControl));
 
   const bool colorSet =
     sendDaliForwardFrame(
       index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER0),
-      DALI_DT8_RGBWAF_LINKED_CHANNEL_CONTROL) &&
+      rgbwafControl) &&
     sendDaliDt8Command(
       index, address, DALI_DT8_SET_TEMPORARY_RGBWAF_CONTROL) &&
     sendDaliForwardFrame(
@@ -622,6 +651,17 @@ void init_matter() {
             String("Received color change for light ") +
             String(i + 1) + " (HSV " + String(hsv.h) + ", " +
             String(hsv.s) + ", " + String(hsv.v) + ")");
+          if (daliLightInfo[i].rgbwafChannelCount == 4) {
+            const bool brightnessChanged =
+              hsv.v != lights[i].brightness() && lights[i].isOn();
+            if (!setDaliColor(i, hsv, lights[i].isOn())) {
+              return false;
+            }
+            if (brightnessChanged) {
+              return handleMatterLightBrightness(i, hsv.v);
+            }
+            return true;
+          }
           if (hsv.v != lights[i].brightness() && lights[i].isOn()) {
             handleMatterLightBrightness(i, hsv.v);
           }
