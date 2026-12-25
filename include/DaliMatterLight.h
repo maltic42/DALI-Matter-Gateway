@@ -6,7 +6,10 @@
 
 class DaliMatterLight {
 public:
-  bool begin(MatterLightType type) {
+  bool begin(
+    MatterLightType type,
+    espHsvColor_t initialColor = {0, 0, 64}
+  ) {
     if (isInitialized()) {
       return false;
     }
@@ -23,7 +26,7 @@ public:
 
     if (type == MATTER_LIGHT_EXTENDED_COLOR) {
       colorLight.reset(new MatterColorLight());
-      if (!colorLight->begin(false, {0, 0, 64})) {
+      if (!colorLight->begin(false, initialColor)) {
         colorLight.reset();
         return false;
       }
