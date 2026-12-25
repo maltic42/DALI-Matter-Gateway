@@ -14,12 +14,13 @@
 
 #include <http.h>
 #include <Matter.h>
+#include <DaliMatterLight.h>
 #include <utils.h>
 #include <version.h>
 
 // Build and send the gateway's main HTML page.
 // @param server The web server used to send the response.
-// @param lights The configured Matter dimmable lights.
+// @param lights The configured Matter lights.
 // @param lightCount The number of configured lights.
 // @param lightNames The display name for each light.
 // @param lightIsGroup Whether each light represents a DALI group.
@@ -29,7 +30,7 @@
 
 void handleRoot(
   WebServer &server,
-  MatterDimmableLight lights[],
+  DaliMatterLight lights[],
   uint8_t lightCount,
   const char *lightNames[],
   const bool lightIsGroup[],
@@ -65,11 +66,15 @@ void handleRoot(
       html += "</td><td id='light-state-";
       html += String(i);
       html += "' class='state ";
-      html += lights[i] ? "on'>ON" : "off'>OFF";
+      html += lights[i].isInitialized()
+        ? (lights[i].isOn() ? "on'>ON" : "off'>OFF")
+        : "off'>N/A";
       html += "</td><td id='light-brightness-";
       html += String(i);
       html += "'>";
-      html += String(lights[i].getBrightness());
+      html += lights[i].isInitialized()
+        ? String(lights[i].brightness())
+        : "N/A";
       html += "</td><td>";
       html += lightIsGroup[i] ? "Yes" : "No";
       html += "</td><td>";
@@ -108,7 +113,7 @@ void handleRoot(
   html += "const commissionStatus=document.getElementById('commission-status');";
   html += "const initialCommissioned=";
   html += Matter.isDeviceCommissioned() ? "true;" : "false;";
-  html += "const updateStatus=async()=>{try{const response=await fetch('/status',{cache:'no-store'});if(!response.ok)return;const data=await response.json();if(data.commissioned!==initialCommissioned){window.location.reload();return;}commissionStatus.textContent=data.commissioned?'Commissioned':'Waiting for commissioning';commissionStatus.className='status '+(data.commissioned?'ok':'wait');memory.textContent=`SRAM: ${data.freeHeap} / ${data.heapSize} KB free | PSRAM: ${data.freePsram} / ${data.psramSize} KB free`;data.lights.forEach((light,index)=>{const state=document.getElementById('light-state-'+index);const brightness=document.getElementById('light-brightness-'+index);if(state){state.textContent=light.on?'ON':'OFF';state.className='state '+(light.on?'on':'off');}if(brightness)brightness.textContent=light.brightness;});const wasAtBottom=log.scrollTop+log.clientHeight>=log.scrollHeight-2;const oldTop=log.scrollTop;log.value=data.log;if(wasAtBottom)log.scrollTop=log.scrollHeight;else log.scrollTop=oldTop;}catch(error){}};";
+  html += "const updateStatus=async()=>{try{const response=await fetch('/status',{cache:'no-store'});if(!response.ok)return;const data=await response.json();if(data.commissioned!==initialCommissioned){window.location.reload();return;}commissionStatus.textContent=data.commissioned?'Commissioned':'Waiting for commissioning';commissionStatus.className='status '+(data.commissioned?'ok':'wait');memory.textContent=`SRAM: ${data.freeHeap} / ${data.heapSize} KB free | PSRAM: ${data.freePsram} / ${data.psramSize} KB free`;data.lights.forEach((light,index)=>{const state=document.getElementById('light-state-'+index);const brightness=document.getElementById('light-brightness-'+index);if(state){state.textContent=light.available?(light.on?'ON':'OFF'):'N/A';state.className='state '+(light.available?(light.on?'on':'off'):'');}if(brightness)brightness.textContent=light.available?light.brightness:'N/A';});const wasAtBottom=log.scrollTop+log.clientHeight>=log.scrollHeight-2;const oldTop=log.scrollTop;log.value=data.log;if(wasAtBottom)log.scrollTop=log.scrollHeight;else log.scrollTop=oldTop;}catch(error){}};";
   html += "setInterval(updateStatus,2000);updateStatus();";
   html += "</script></main></body></html>";
   server.send(200, "text/html", html);
@@ -116,7 +121,7 @@ void handleRoot(
 
 // Build and send the current gateway status as JSON.
 // @param server The web server used to send the response.
-// @param lights The configured Matter dimmable lights.
+// @param lights The configured Matter lights.
 // @param lightCount The number of configured lights.
 // @param lightNames The display name for each light.
 // @param lightIsGroup Whether each light represents a DALI group.
@@ -126,7 +131,7 @@ void handleRoot(
 
 void handleStatus(
   WebServer &server,
-  MatterDimmableLight lights[],
+  DaliMatterLight lights[],
   uint8_t lightCount,
   const char *lightNames[],
   const bool lightIsGroup[],
@@ -156,9 +161,11 @@ void handleStatus(
     json += "{\"name\":\"";
     json += escapeJson(lightNames[i]);
     json += "\",\"on\":";
-    json += lights[i] ? "true" : "false";
+    json += lights[i].isInitialized() && lights[i].isOn() ? "true" : "false";
     json += ",\"brightness\":";
-    json += String(lights[i].getBrightness());
+    json += lights[i].isInitialized() ? String(lights[i].brightness()) : "0";
+    json += ",\"available\":";
+    json += lights[i].isInitialized() ? "true" : "false";
     json += "}";
   }
   json += "],\"log\":\"";

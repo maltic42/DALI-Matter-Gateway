@@ -23,6 +23,7 @@
 #include <ArduinoOTA.h>
 #include <time.h>
 #include <DALI_lib.h>
+#include <DaliMatterLight.h>
 #include <secrets.h>
 #include <light_definitions.h>
 #include <timezone.h>
@@ -30,7 +31,7 @@
 #include <http.h>
 
 // Matter variables
-MatterDimmableLight *lights;
+DaliMatterLight *lights;
 uint32_t lastMatterMessageMillis = 0;
 bool MatterCommissionedMessageShown = false;
 bool updateDaliValues = false;
@@ -97,7 +98,6 @@ void init_dali() {
 
 
 void query_dali_light_types() {
-
     for (uint8_t i = 0; i < lightCount; ++i) {
 
         DaliLightInfo &light = daliLightInfo[i];
@@ -330,11 +330,194 @@ bool setLightState(bool state, uint8_t brightness) {
   return true;
 }
 
+void setDaliLightLevel(uint8_t index, uint8_t level) {
+  uint8_t address = lightSetIds[index];
+  if (lightIsGroup[index]) {
+    address += 64;
+  }
+
+  addLogLine(webLog,
+    String("Setting DALI ") +
+    (lightIsGroup[index] ? "group " : "device ") +
+    String(lightSetIds[index]) +
+    " to brightness " + String(level));
+  dali.set_level(level, address);
+}
+
+uint8_t getDaliLightAddress(uint8_t index) {
+  return lightIsGroup[index] ? lightSetIds[index] + 64 : lightSetIds[index];
+}
+
+constexpr uint8_t DALI_DT8_RGBWAF_LINKED_CHANNEL_CONTROL = 0x7F;
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_X_COORDINATE = 0xE0;
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_Y_COORDINATE = 0xE1;
+constexpr uint8_t DALI_DT8_ACTIVATE = 0xE2;
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_RGB_DIM_LEVEL = 0xEB;
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_WAF_DIM_LEVEL = 0xEC;
+constexpr uint8_t DALI_DT8_SET_TEMPORARY_RGBWAF_CONTROL = 0xED;
+constexpr uint8_t DALI_COMMAND_OFF = 0x00;
+
+bool sendDaliForwardFrame(uint8_t index, uint8_t firstByte, uint8_t secondByte) {
+  uint8_t frame[] = {firstByte, secondByte};
+  const uint8_t result = dali.tx_wait(frame, 16);
+  if (result == DALI_OK) {
+    return true;
+  }
+
+  addLogLine(webLog,
+    String("Failed to send DALI frame for light ") +
+    String(index + 1) + " (0x" + byteToHex(firstByte) + " 0x" +
+    byteToHex(secondByte) + "), error " + String(result));
+  return false;
+}
+
+bool sendDaliDt8Command(uint8_t index, uint8_t address, uint8_t command) {
+  return sendDaliForwardFrame(
+           index, static_cast<uint8_t>(DALI_ENABLE_DEVICE_TYPE_X), 8) &&
+         sendDaliForwardFrame(
+           index, static_cast<uint8_t>((address << 1) | 1), command);
+}
+
+bool setDaliRgbwColor(uint8_t index, uint8_t address, espHsvColor_t hsv, bool state) {
+  hsv.v = state ? 254 : 0;
+
+  espRgbColor_t rgb = espHsvColorToRgbColor(hsv);
+  rgb.r = min(rgb.r, static_cast<uint8_t>(254));
+  rgb.g = min(rgb.g, static_cast<uint8_t>(254));
+  rgb.b = min(rgb.b, static_cast<uint8_t>(254));
+
+  // Move the shared RGB component into W so the resulting color is preserved.
+  const uint8_t white = min(rgb.r, min(rgb.g, rgb.b));
+  const uint8_t red = rgb.r - white;
+  const uint8_t green = rgb.g - white;
+  const uint8_t blue = rgb.b - white;
+
+  addLogLine(webLog,
+    String("Setting DALI RGBW for light ") + String(index + 1) +
+    ": R=" + String(red) + " G=" + String(green) +
+    " B=" + String(blue) + " W=" + String(white));
+
+  const bool colorSet =
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER0),
+      DALI_DT8_RGBWAF_LINKED_CHANNEL_CONTROL) &&
+    sendDaliDt8Command(
+      index, address, DALI_DT8_SET_TEMPORARY_RGBWAF_CONTROL) &&
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER0), red) &&
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER1), green) &&
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER2), blue) &&
+    sendDaliDt8Command(
+      index, address, DALI_DT8_SET_TEMPORARY_RGB_DIM_LEVEL) &&
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER0), white) &&
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER1), 0xFF) &&
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER2), 0xFF) &&
+    sendDaliDt8Command(
+      index, address, DALI_DT8_SET_TEMPORARY_WAF_DIM_LEVEL) &&
+    sendDaliDt8Command(index, address, DALI_DT8_ACTIVATE);
+  if (!colorSet) {
+    return false;
+  }
+
+  if (!state) {
+    return sendDaliForwardFrame(
+      index, static_cast<uint8_t>((address << 1) | 1), DALI_COMMAND_OFF);
+  }
+
+  return true;
+}
+
+bool setDaliXyColor(uint8_t index, uint8_t address, espHsvColor_t hsv, bool state) {
+  espHsvColor_t fullBrightnessHsv = hsv;
+  fullBrightnessHsv.v = 254;
+  const espXyColor_t xy = espRgbColorToXYColor(
+    espHsvColorToRgbColor(fullBrightnessHsv));
+
+  addLogLine(webLog,
+    String("Setting DALI XY for light ") + String(index + 1) +
+    ": X=" + String(xy.x) + " Y=" + String(xy.y));
+
+  const bool colorSet =
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER0),
+      static_cast<uint8_t>(xy.x & 0xFF)) &&
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER1),
+      static_cast<uint8_t>(xy.x >> 8)) &&
+    sendDaliDt8Command(index, address, DALI_DT8_SET_TEMPORARY_X_COORDINATE) &&
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER0),
+      static_cast<uint8_t>(xy.y & 0xFF)) &&
+    sendDaliForwardFrame(
+      index, static_cast<uint8_t>(DALI_DATA_TRANSFER_REGISTER1),
+      static_cast<uint8_t>(xy.y >> 8)) &&
+    sendDaliDt8Command(index, address, DALI_DT8_SET_TEMPORARY_Y_COORDINATE) &&
+    sendDaliDt8Command(index, address, DALI_DT8_ACTIVATE);
+  if (!colorSet) {
+    return false;
+  }
+
+  return sendDaliForwardFrame(
+    index, static_cast<uint8_t>(address << 1), state ? hsv.v : 0);
+}
+
+bool setDaliColor(uint8_t index, espHsvColor_t hsv, bool state) {
+  const uint8_t address = getDaliLightAddress(index);
+  const DaliLightInfo &light = daliLightInfo[index];
+
+  if (light.rgbwafChannelCount == 4) {
+    return setDaliRgbwColor(index, address, hsv, state);
+  }
+  if (light.supportsXY) {
+    return setDaliXyColor(index, address, hsv, state);
+  }
+
+  addLogLine(webLog,
+    String("Cannot set DALI color for light ") + String(index + 1) +
+    ": no supported RGBW or XY mode was detected.");
+  return false;
+}
+
+bool handleMatterLightOnOff(uint8_t index, bool state) {
+  addLogLine(webLog,
+    String("Received OnOff change for light ") +
+    String(index + 1) + " changed to " + (state ? "ON" : "OFF"));
+
+  if (updateDaliValues) {
+    if (MatterColorLight *color = lights[index].color()) {
+      if (state) {
+        setDaliLightLevel(index, color->getColorHSV().v);
+      }
+      return setDaliColor(index, color->getColorHSV(), state);
+    }
+    setDaliLightLevel(index, state ? lights[index].brightness() : 0);
+  }
+  return true;
+}
+
+bool handleMatterLightBrightness(uint8_t index, uint8_t level) {
+  addLogLine(webLog,
+    String("Received brightness change for light ") +
+    String(index + 1) + " changed to " + String(level));
+
+  if (lights[index].isOn() && updateDaliValues) {
+    setDaliLightLevel(index, level);
+  }
+  return true;
+}
+
 // Turn off all Matter lights and decommission the device.
 
 void handleDecommission() {
   for (uint8_t i = 0; i < lightCount; ++i) {
-    lights[i] = false;
+    if (lights[i].isInitialized()) {
+      lights[i].setOnOff(false);
+    }
   }
   Matter.decommission();
   server.send(200, "text/plain", "Decommissioning...\n");
@@ -400,42 +583,62 @@ void init_webserver() {
 
 void init_matter() {
   addLogLine(webLog, "Setting up Matter ...");
+  uint8_t initializedLights = 0;
   for (uint8_t i = 0; i < lightCount; ++i) {
+    const MatterLightType type = daliLightInfo[i].matterType;
+    if (type == MATTER_LIGHT_NONE) {
+      addLogLine(webLog,
+        String("Skipping light ") + String(i + 1) +
+        ": no supported Matter light type detected.");
+      continue;
+    }
 
-    lights[i].begin();
+    if (!lights[i].begin(type)) {
+      addLogLine(webLog,
+        String("Failed to create Matter endpoint for light ") +
+        String(i + 1));
+      continue;
+    }
+    ++initializedLights;
 
-    // set the callback function to handle the Light state change
-    lights[i].onChange(setLightState);
-  
-    // lambda functions are used to set the attribute change callbacks
-    lights[i].onChangeOnOff([i](bool state) {
-      addLogLine(webLog, String("Received OnOff change for light ")+String(i + 1)+String(" changed to ")+String(state ? "ON" : "OFF"));
-      if ((!state) && (updateDaliValues)) {
-        if (lightIsGroup[i]) {
-          addLogLine(webLog, String("Setting DALI group ")+String(lightSetIds[i])+String(" to brightness 0"));
-          dali.set_level(0, 64+lightSetIds[i]);
-          
-        } else {
-          addLogLine(webLog, String("Setting DALI device ")+String(lightSetIds[i])+String(" to brightness 0"));
-          dali.set_level(0, lightSetIds[i]);
-        }  
-      }
-      return true;
-    });
-    lights[i].onChangeBrightness([i](uint8_t level) {
-      addLogLine(webLog, String("Received brightness change for light ")+String(i + 1)+String(" changed to ")+String(level));
-      if ((lights[i].getOnOff()) && (updateDaliValues)) {
-        if (lightIsGroup[i]) {
-          addLogLine(webLog, String("Setting DALI group ")+String(lightSetIds[i])+String(" to brightness ")+String(level));
-          dali.set_level(level, 64+lightSetIds[i]);
-        } else {
-          addLogLine(webLog, String("Setting DALI device ")+String(lightSetIds[i])+String(" to brightness ")+String(level));
-          dali.set_level(level, lightSetIds[i]); 
+    if (MatterDimmableLight *dimmable = lights[i].dimmable()) {
+      dimmable->onChange(setLightState);
+      dimmable->onChangeOnOff([i](bool state) {
+        return handleMatterLightOnOff(i, state);
+      });
+      dimmable->onChangeBrightness([i](uint8_t level) {
+        return handleMatterLightBrightness(i, level);
+      });
+      addLogLine(webLog,
+        String("Created dimmable Matter endpoint for light ") +
+        String(i + 1));
+    } else if (MatterColorLight *color = lights[i].color()) {
+      color->onChangeOnOff([i](bool state) {
+        return handleMatterLightOnOff(i, state);
+      });
+      color->onChangeColorHSV([i](espHsvColor_t hsv) {
+        if (updateDaliValues) {
+          addLogLine(webLog,
+            String("Received color change for light ") +
+            String(i + 1) + " (HSV " + String(hsv.h) + ", " +
+            String(hsv.s) + ", " + String(hsv.v) + ")");
+          if (hsv.v != lights[i].brightness() && lights[i].isOn()) {
+            handleMatterLightBrightness(i, hsv.v);
+          }
+          return setDaliColor(i, hsv, lights[i].isOn());
         }
-     }
-      return true;
-    });
+        return true;
+      });
+      addLogLine(webLog,
+        String("Created RGBW Matter endpoint for light ") +
+        String(i + 1));
+    }
   } 
+
+  if (initializedLights == 0) {
+    addLogLine(webLog, "No Matter light endpoints could be created.");
+    return;
+  }
 
   Matter.setVendorName("toad.de");
   Matter.setDeviceName("DALI-Matter-Bridge");
@@ -481,7 +684,7 @@ void init_matter() {
 void setup() {
   Serial.begin(115200);
 
-  lights = new MatterDimmableLight[lightCount];
+  lights = new DaliMatterLight[lightCount];
 
   addLogLine(webLog, "Starting up ...");
 
@@ -536,6 +739,9 @@ void loop() {
     updateCloudValues=false;
     updateDaliValues=false;
     for (uint8_t i = 0; i < lightCount; ++i) {
+      if (!lights[i].isInitialized()) {
+        continue;
+      }
       level = dali.cmd(DALI_QUERY_ACTUAL_LEVEL, lightStatusIds[i]);
       addLogLine(webLog, String("Current status of DALI light ")+String(i + 1)+String(": ")+lightNames[i]+String(" | DALI address: ")+String(lightStatusIds[i])+String(" | brightness: ")+String(level));
       if (level == 0) {
@@ -570,7 +776,10 @@ void loop() {
     if (MatterCommissionedMessageShown == false) {
       addLogLine(webLog, "Matter Node is commissioned and connected to the network. Ready for use.");
       for (uint8_t i = 0; i < lightCount; ++i) {
-        addLogLine(webLog, String("Initial state ")+String(i + 1)+String(": ")+String(lights[i] ? "ON" : "OFF")+String(" | brightness: ")+String(lights[i].getBrightness()));
+        if (!lights[i].isInitialized()) {
+          continue;
+        }
+        addLogLine(webLog, String("Initial state ")+String(i + 1)+String(": ")+String(lights[i].isOn() ? "ON" : "OFF")+String(" | brightness: ")+String(lights[i].brightness()));
         lights[i].updateAccessory();
       }
       MatterCommissionedMessageShown = true;
