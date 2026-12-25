@@ -190,6 +190,7 @@ void init_matter() {
         if (lightIsGroup[i]) {
           addLogLine(webLog, String("Setting DALI group ")+String(lightSetIds[i])+String(" to brightness 0"));
           dali.set_level(0, 64+lightSetIds[i]);
+          
         } else {
           addLogLine(webLog, String("Setting DALI device ")+String(lightSetIds[i])+String(" to brightness 0"));
           dali.set_level(0, lightSetIds[i]);
@@ -205,7 +206,7 @@ void init_matter() {
           dali.set_level(level, 64+lightSetIds[i]);
         } else {
           addLogLine(webLog, String("Setting DALI device ")+String(lightSetIds[i])+String(" to brightness ")+String(level));
-          dali.set_level(level, lightSetIds[i]);
+          dali.set_level(level, lightSetIds[i]); 
         }
      }
       return true;
